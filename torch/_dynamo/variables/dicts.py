@@ -221,11 +221,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
     _nonvar_fields = {
         "_checking_python_constant",
-        # Reachability has to match what codegen emits, and codegen only
-        # ever emits self.items (removals set should_reconstruct_all rather
-        # than being recorded here). This is a construction-time snapshot,
-        # read only for keys that are still in self.items, so traversing it
-        # would make removed elements look reachable.
+        "_keys_copied",
+        # Codegen consults this snapshot only for keys still in self.items.
+        # An update from a frozendict can replace their sources. Traversing
+        # the snapshot would also make removed elements look reachable.
         "original_items",
         *VariableTracker._nonvar_fields,
     }
@@ -244,6 +243,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             kwargs.pop("should_reconstruct_all")
         if "_checking_python_constant" in kwargs:
             kwargs.pop("_checking_python_constant")
+        self._keys_copied = kwargs.pop("_keys_copied", False)
 
         super().__init__(**kwargs)
 
@@ -961,7 +961,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 "trace time."
             )
         )
+        self.mark_keys_copied()
         return self._new_dict(self.items.copy())
+
+    def mark_keys_copied(self) -> None:
+        # Stored-hash fast paths can share key trackers without calling iter().
+        self._keys_copied = True
 
     def dict_get(
         self,
@@ -1153,9 +1158,33 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             while isinstance(owner, MappingProxyVariable):
                 owner = owner.dv_dict
             if isinstance(owner, FrozenDictVariable):
-                FrozenDictVariable.unsupported("dict merge from frozen keys")
+                args = [owner]
         if args and isinstance(args[0], FrozenDictVariable):
-            FrozenDictVariable.unsupported("dict.update")
+            if type(self) is not ConstDictVariable:
+                FrozenDictVariable.unsupported("merging into a dict subclass")
+            if self.items and self.source is None:
+                FrozenDictVariable.unsupported(
+                    "dict.update cannot recover local key identities"
+                )
+            if any(id(k) in tx.output.untracked_keyword_ids for k in kwargs):
+                FrozenDictVariable.unsupported("dict.update with expanded keywords")
+            # A copy (including dict union) or earlier iteration may still
+            # reference the old key trackers, before we assign runtime sources.
+            if self.source and (
+                self._keys_copied or self.source in tx.output.guard_on_key_order
+            ):
+                FrozenDictVariable.unsupported(
+                    "dict.update after copying keys or guarding their order"
+                )
+            items = FrozenDictVariable.snapshot_items(tx, self)
+            # Identity comparisons must also account for retained destination keys.
+            members = tx.output.frozendict_members
+            if members is not None:
+                members.update(key.vt.source or key.vt for key in items)
+            if items is not self.items:
+                self.items.clear()
+                self.items.update(items)
+                self.original_items = {k.vt: v for k, v in items.items()}
         if args or kwargs:
             tx.output.side_effects.mutation(self)
         if args:
@@ -1165,7 +1194,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             members = (
                 tx.output.frozendict_members if self.source and self.items else None
             )
-            if isinstance(other, ConstDictVariable):
+            if isinstance(other, FrozenDictVariable):
+                self.items.update(other.items)
+            elif isinstance(other, ConstDictVariable):
                 # NB - Guard on all the keys of the other dict to ensure
                 # correctness.
                 other_name = (
@@ -1346,7 +1377,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L4643-L4658
         if isinstance(other, FrozenDictVariable):
-            other.unsupported("dict union")
+            return other.nb_or_impl(tx, self, not reverse, from_dict=True)
         self_, other_ = (other, self) if reverse else (self, other)
         if pydict_check(self_) and pydict_check(other_):
             # dict.__or__ copies and merges via internal helpers, bypassing a
@@ -2242,14 +2273,17 @@ class FrozenDictVariable(VariableTracker):
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return ConstantVariable.create(repr(self._literal_snapshot({}, for_repr=True)))
 
+    def _non_mapping_result(self, other: VariableTracker) -> VariableTracker:
+        # Eager ignores set elements. Tracing them can replay their __hash__.
+        if isinstance(other, (variables.SetVariable, variables.FrozensetVariable)):
+            self.unsupported("frozendict operation with a set")
+        return ConstantVariable.create(NotImplemented)
+
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
     ) -> VariableTracker:
         if not isinstance(other, (ConstDictVariable, FrozenDictVariable)):
-            # Eager ignores set elements. Tracing them can replay their __hash__.
-            if isinstance(other, (variables.SetVariable, variables.FrozensetVariable)):
-                self.unsupported("frozendict comparison with a set")
-            return ConstantVariable.create(NotImplemented)
+            return self._non_mapping_result(other)
         if op not in ("__eq__", "__ne__"):
             return ConstantVariable.create(NotImplemented)
         if isinstance(other, ConstDictVariable):
@@ -2269,8 +2303,32 @@ class FrozenDictVariable(VariableTracker):
         tx: "InstructionTranslatorBase",
         other: VariableTracker,
         reverse: bool = False,
+        *,
+        from_dict: bool = False,
     ) -> VariableTracker:
-        self.unsupported("union")
+        other = other.realize()
+        if isinstance(other, ConstDictVariable):
+            if type(other) is not ConstDictVariable:
+                self.unsupported("frozendict union with a dict subclass")
+            # A local dict may be a copy of an input. Without its source we
+            # cannot guard the order or recover the current call's key objects.
+            if other.items and other.source is None:
+                self.unsupported("frozendict union cannot recover local key identities")
+            items = self.construct(tx, [other], {}).items
+            if reverse:
+                return other._new_dict(items | self.items)
+            # Only the frozen slot reuses its operand. dict.__ror__ always copies.
+            if not items and not from_dict:
+                return self
+            return type(self)(tx, self.items | items)
+        if not isinstance(other, FrozenDictVariable):
+            return self._non_mapping_result(other)
+        left, right = (other, self) if reverse else (self, other)
+        if not left.items:
+            return right
+        if not right.items:
+            return left
+        return type(self)(tx, left.items | right.items)
 
 
 class MappingProxyVariable(VariableTracker):  # noqa: RVT001
